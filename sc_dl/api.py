@@ -5,16 +5,22 @@ Die Endpunkte stammen aus dem Quellcode von hpi-schul-cloud/schulcloud-server.
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 
-USER_AGENT = "schulcloud-downloader/0.1"
+from . import __version__
+
+USER_AGENT = f"schulcloud-downloader/{__version__}"
 PAGE_SIZE = 50
 RETRY_STATUS = {429, 500, 502, 503, 504}
+# Mindestabstand zwischen zwei Anfragen (über alle Threads hinweg), also höchstens rund 33 pro Sekunde.
+DEFAULT_DELAY = 0.03
+CHUNK_SIZE = 1 << 18
 
 
 class ApiError(Exception):
@@ -26,6 +32,40 @@ class ApiError(Exception):
 
 class AuthError(ApiError):
     pass
+
+
+class Cancelled(Exception):
+    """Der Vorgang wurde vom Benutzer abgebrochen."""
+
+    def __init__(self) -> None:
+        super().__init__("Abgebrochen.")
+
+
+class RateGate:
+    """Hält einen Mindestabstand zwischen Anfragen ein, auch wenn mehrere Threads gleichzeitig arbeiten."""
+
+    def __init__(self, interval: float):
+        self.interval = max(0.0, interval)
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def wait(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            start = max(now, self._next)
+            self._next = start + self.interval
+        if start > now:
+            time.sleep(start - now)
+
+    def pause(self, seconds: float) -> None:
+        """Alle Anfragen für `seconds` anhalten (wenn die Schul-Cloud um eine Pause bittet)."""
+        with self._lock:
+            self._next = max(self._next, time.monotonic() + seconds)
+
+
+def retry_wait(resp: httpx.Response, attempt: int) -> float:
+    wait = resp.headers.get("Retry-After", "")
+    return min(float(wait), 60.0) if wait.isdigit() else float(min(2**attempt, 30))
 
 
 def login_local(base_url: str, username: str, password: str, transport: httpx.BaseTransport | None = None) -> str:
@@ -50,7 +90,7 @@ class SchulCloudClient:
         base_url: str,
         token: str,
         api_v1_prefix: str = "/api/v1",
-        delay: float = 0.1,
+        delay: float = DEFAULT_DELAY,
         transport: httpx.BaseTransport | None = None,
         retries: int = 3,
     ):
@@ -58,6 +98,7 @@ class SchulCloudClient:
         self.api_v1_prefix = "/" + api_v1_prefix.strip("/")
         self.delay = delay
         self.retries = retries
+        self._gate = RateGate(delay)
         self._client = httpx.Client(
             base_url=self.base_url,
             timeout=httpx.Timeout(60, connect=15),
@@ -88,18 +129,19 @@ class SchulCloudClient:
         attempt = 0
         while True:
             attempt += 1
-            if self.delay:
-                time.sleep(self.delay)
+            self._gate.wait()
             try:
                 resp = self._client.request(method, path, **kwargs)
             except httpx.TransportError:
                 if attempt > self.retries:
                     raise
-                time.sleep(2**attempt)
+                time.sleep(min(2**attempt, 30))
                 continue
             if resp.status_code in RETRY_STATUS and attempt <= self.retries:
-                wait = resp.headers.get("Retry-After")
-                time.sleep(float(wait) if wait and wait.isdigit() else 2**attempt)
+                wait = retry_wait(resp, attempt)
+                if resp.status_code == 429:
+                    self._gate.pause(wait)
+                time.sleep(wait)
                 continue
             if resp.status_code == 401:
                 raise AuthError(401, "Nicht angemeldet oder Token abgelaufen. Bitte `sc-dl login` ausführen.", path)
@@ -183,8 +225,18 @@ class SchulCloudClient:
             return url
         return f"/api/v3/file/download/{file_record['id']}/{quote(file_record['name'])}"
 
-    def download_to(self, url: str, target: Path, authenticated: bool = True) -> int:
-        """Lädt `url` nach `target` (über eine .part-Datei). Gibt die Bytes zurück."""
+    def download_to(
+        self,
+        url: str,
+        target: Path,
+        authenticated: bool = True,
+        on_bytes: Callable[[int], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> int:
+        """Lädt `url` nach `target` (über eine .part-Datei). Gibt die Bytes zurück.
+
+        `on_bytes` bekommt laufend die Zahl neu geladener Bytes (negativ, wenn ein Versuch wiederholt wird).
+        """
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(target.name + ".part")
         absolute = urljoin(self.base_url + "/", url)
@@ -195,24 +247,42 @@ class SchulCloudClient:
         attempt = 0
         while True:
             attempt += 1
+            written = 0
             try:
-                written = 0
+                if should_stop and should_stop():
+                    raise Cancelled()
                 with client.stream("GET", absolute, follow_redirects=True) as resp:
                     if resp.status_code in RETRY_STATUS and attempt <= self.retries:
-                        time.sleep(2**attempt)
+                        time.sleep(retry_wait(resp, attempt))
                         continue
                     if resp.status_code == 401:
                         raise AuthError(401, "Token abgelaufen", url)
                     if resp.status_code >= 400:
                         raise ApiError(resp.status_code, "Download fehlgeschlagen", url)
                     with open(tmp, "wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=1 << 16):
+                        for chunk in resp.iter_bytes(chunk_size=CHUNK_SIZE):
+                            if should_stop and should_stop():
+                                raise Cancelled()
                             fh.write(chunk)
                             written += len(chunk)
+                            if on_bytes:
+                                on_bytes(len(chunk))
                 tmp.replace(target)
                 return written
             except httpx.TransportError:
                 tmp.unlink(missing_ok=True)
+                if on_bytes and written:
+                    on_bytes(-written)
                 if attempt > self.retries:
                     raise
-                time.sleep(2**attempt)
+                # In kleinen Schritten warten, damit ein Abbruch sofort wirkt.
+                deadline = time.monotonic() + min(2**attempt, 30)
+                while time.monotonic() < deadline:
+                    if should_stop and should_stop():
+                        raise Cancelled()
+                    time.sleep(0.1)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                if on_bytes and written:
+                    on_bytes(-written)
+                raise

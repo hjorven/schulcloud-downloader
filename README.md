@@ -10,6 +10,10 @@ Das Tool liest nur. Es ändert, löscht oder lädt nichts in der Schul-Cloud hoc
 
 Anmelden, alle Fundstellen ansehen, auswählen und herunterladen. In Chrome und Edge speichert die Seite direkt in einen Ordner deiner Wahl, in anderen Browsern als ZIP-Datei.
 
+- Suchfeld, Dateityp-Knöpfe und "Geändert seit" grenzen die Liste ein. Geladen wird genau das, was angezeigt und angehakt ist.
+- Während des Downloads siehst du Fortschritt, Geschwindigkeit und Restzeit und kannst jederzeit abbrechen.
+- Schlägt eine Datei fehl, wird sie mit Grund aufgelistet und lässt sich mit einem Klick erneut versuchen.
+
 Die Seite hat keinen eigenen Server. Anmeldung und Downloads laufen direkt zwischen deinem Browser und der Schul-Cloud, das Passwort wird nicht gespeichert. Falls die Schul-Cloud Anfragen von dieser Seite blockiert, zeigt die Seite einen Hinweis; dann die lokale Version unten nutzen (`sc-dl web`), die genauso aussieht.
 
 ## Was geladen wird
@@ -19,11 +23,15 @@ Die Seite hat keinen eigenen Server. Anmeldung und Downloads laufen direkt zwisc
 | Dateien in Themen | `<Kurs>/Themen/01 <Thema>/` |
 | In Themen verlinkte Kursdateien | zusätzlich im Ordner des Themas |
 | Dateien an Aufgaben | `<Kurs>/Aufgaben/<Aufgabe>/` |
+| Text über einer Aufgabe (Aufgabenstellung, Abgabetermin) | `<Kurs>/Aufgaben/<Aufgabe>/Aufgabenstellung.html` |
+| Texte und Links eines Themas | `<Kurs>/Themen/01 <Thema>/Thema.html` |
 | Datei-Elemente und Datei-Ordner in Boards | `<Kurs>/Board - <Titel>/01 <Spalte>/01 <Karte>/` |
 | Alter Bereich "Kursdateien" | `<Kurs>/Kursdateien/<Ordner>/` |
 | Boards in den neuen Räumen | `Raum <Name>/Board - <Titel>/...` |
 
-Bereits geladene Dateien merkt sich das Tool in `.sc-dl-index.json` im Zielordner. Ein zweiter Lauf lädt nur neue oder geänderte Dateien.
+Die HTML-Dateien mit den Texten öffnest du per Doppelklick im Browser. Bilder, die im Text eingebettet sind, zeigt die Datei nur an, wenn sie frei im Netz liegen; an die Aufgabe angehängte Dateien liegen ohnehin daneben im Ordner.
+
+Bereits geladene Dateien merkt sich das Tool in `.sc-dl-index.json` im Zielordner. Ein zweiter Lauf lädt nur neue oder geänderte Dateien. Heruntergeladene Dateien bekommen das Änderungsdatum aus der Schul-Cloud, damit sie sich im Dateimanager nach Datum sortieren lassen.
 
 ## Installation
 
@@ -59,7 +67,9 @@ Danach steht der Befehl `sc-dl` zur Verfügung, solange die `.venv` aktiv ist.
 sc-dl web
 ```
 
-Dort E-Mail und Passwort eingeben, das Tool sucht alle Kurse und Räume durch und zeigt alles als aufklappbare Liste mit Häkchen. Suchfeld und Dateityp-Knöpfe helfen beim Eingrenzen, dann Zielordner eintragen und "Herunterladen" klicken. Beenden mit `Strg+C` im Terminal.
+Dort E-Mail und Passwort eingeben, das Tool sucht alle Kurse und Räume durch und zeigt alles als aufklappbare Liste mit Häkchen. Suchfeld, Dateityp-Knöpfe und "Geändert seit" helfen beim Eingrenzen, dann Zielordner eintragen und "Herunterladen" klicken. Am Ende öffnet "Ordner öffnen" den Zielordner. Beenden mit `Strg+C` im Terminal.
+
+Die Seite ist dieselbe wie die Browser-Version oben, nur dass hier dein Rechner die Anfragen stellt. Eine noch gültige Anmeldung wird beim nächsten Start angeboten; "Abmelden" löscht sie.
 
 Die Seite ist nur unter `http://127.0.0.1` erreichbar, nicht aus dem Netz. Zugangsdaten gehen nur an die Schul-Cloud.
 
@@ -139,18 +149,23 @@ sc-dl download --out ~/Schulcloud --kurs "Physik" --dry-run
 | `--seit DATUM`, `--bis DATUM` | Änderungsdatum, Format `2026-09-01` oder `01.09.2026` |
 | `--nur kurse` / `--nur raeume` | Nur einen der beiden Bereiche |
 | `--ohne-kursdateien` | Alten Bereich "Kursdateien" auslassen |
-| `--parallel N` | Gleichzeitige Downloads (Standard 3) |
+| `--ohne-texte` | Texte von Aufgaben und Themen nicht als HTML-Datei mitspeichern |
+| `--langsam` | Beim Einsammeln nur eine Anfrage zur Zeit stellen (falls die Schul-Cloud bremst) |
+| `--parallel N` | Gleichzeitige Downloads (Standard 4, höchstens 8) |
 | `--dry-run` | Nichts laden, nur anzeigen |
 
 ## Hinweise
 
 - Es werden nur Dateien geladen, die dein Konto ohnehin sehen darf.
-- Das Tool macht kurze Pausen zwischen Anfragen und lädt standardmäßig höchstens 3 Dateien gleichzeitig, um die Schul-Cloud nicht zu belasten.
+- Beim Einsammeln laufen bis zu 6 Anfragen gleichzeitig mit einem Mindestabstand von 0,03 Sekunden, beim Herunterladen standardmäßig 4 Dateien gleichzeitig. Bittet die Schul-Cloud um eine Pause (HTTP 429), hält sich das Tool daran. Mit `--langsam` geht es so gemächlich wie früher.
+- Im Terminal zeigt eine Statuszeile Fortschritt, Geschwindigkeit und Restzeit. Fehlgeschlagene Dateien werden am Ende aufgelistet.
 - Läuft das Token während eines langen Downloads ab, einfach `sc-dl login` und den gleichen Befehl erneut starten. Fertige Dateien werden übersprungen.
 
 ## Entwicklung
 
-Die Browser-Version liegt in `web/` (reines HTML/JavaScript, keine Abhängigkeiten) und wird bei jedem Push auf `main` über `.github/workflows/pages.yml` veröffentlicht. Einmalig nötig: im Repo unter Settings, Pages, Source "GitHub Actions" auswählen.
+Die Oberfläche liegt in `web/` (reines HTML/JavaScript/CSS, keine Abhängigkeiten) und wird doppelt genutzt: als Browser-Version, die bei jedem Push auf `main` über `.github/workflows/pages.yml` veröffentlicht wird, und als Seite von `sc-dl web` (bei der Installation als `sc_dl/webui` mit eingepackt). `web/app.js` enthält Schnittstelle, Einsammeln und ZIP, `web/ui.js` die Bedienung für beide Varianten. Einmalig nötig: im Repo unter Settings, Pages, Source "GitHub Actions" auswählen.
+
+Bei einer neuen Version die Nummer an drei Stellen gleich setzen (ein Test prüft das): `sc_dl/__init__.py`, `pyproject.toml` und die `?v=`-Angaben in `web/index.html`.
 
 ```bash
 python -m pip install ".[test]"

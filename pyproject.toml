@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "schulcloud-downloader"
-version = "0.1.0"
+version = "0.2.0"
 description = "Massendownload eigener Materialien aus der Schul-Cloud (dBildungscloud / Schul-Cloud Brandenburg)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -17,10 +17,14 @@ test = ["pytest>=8"]
 sc-dl = "sc_dl.cli:main"
 
 [tool.setuptools]
-packages = ["sc_dl"]
+packages = ["sc_dl", "sc_dl.webui"]
+
+# Die Oberfläche liegt in web/ (wird so auch auf GitHub Pages veröffentlicht) und wird als sc_dl/webui mit installiert.
+[tool.setuptools.package-dir]
+"sc_dl.webui" = "web"
 
 [tool.setuptools.package-data]
-sc_dl = ["*.html"]
+"sc_dl.webui" = ["*.html", "*.js", "*.css"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

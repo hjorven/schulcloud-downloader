@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from .api import ApiError, AuthError, SchulCloudClient
+from .api import AuthError, Cancelled, SchulCloudClient
 from .crawler import FileItem
+
+DEFAULT_WORKERS = 4
+MAX_WORKERS = 8
 
 INDEX_NAME = ".sc-dl-index.json"
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -55,12 +61,43 @@ def plan_paths(items: list[FileItem], out_dir: Path) -> list[tuple[FileItem, Pat
     return planned
 
 
+def plan_selected(all_items: list[FileItem], selected: list[FileItem], out_dir: Path) -> list[tuple[FileItem, Path]]:
+    """Zielpfade für eine Auswahl. Geplant wird über alle gefundenen Dateien, damit eine Datei immer
+    denselben Namen bekommt, egal was sonst gerade ausgewählt ist (wichtig bei gleichnamigen Dateien)."""
+    wanted = {id(item) for item in selected}
+    return [(item, path) for item, path in plan_paths(all_items, out_dir) if id(item) in wanted]
+
+
 @dataclass
 class DownloadResult:
     downloaded: int = 0
     skipped: int = 0
     failed: int = 0
     bytes: int = 0
+    cancelled: bool = False
+    errors: list[str] = field(default_factory=list)
+    failed_items: list[FileItem] = field(default_factory=list)
+
+
+@dataclass
+class DownloadProgress:
+    done: int = 0
+    total: int = 0
+    bytes_done: int = 0
+    bytes_total: int = 0
+    current: str = ""
+
+
+def set_mtime(item: FileItem, target: Path) -> None:
+    """Setzt das Änderungsdatum der Datei auf das aus der Schul-Cloud (praktisch zum Sortieren)."""
+    stamp = item.updated or item.created
+    if not stamp:
+        return
+    try:
+        ts = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+        os.utime(target, (ts, ts))
+    except (ValueError, OSError, OverflowError):
+        pass
 
 
 class Index:
@@ -95,13 +132,24 @@ class Index:
         tmp.replace(self.path)
 
 
+def write_text_item(item: FileItem, target: Path) -> int:
+    """Schreibt einen Aufgaben- oder Thementext, der schon beim Einsammeln geladen wurde."""
+    data = item.content or b""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".part")
+    tmp.write_bytes(data)
+    tmp.replace(target)
+    return len(data)
+
+
 def download_all(
     client: SchulCloudClient,
     planned: list[tuple[FileItem, Path]],
     out_dir: Path,
-    workers: int = 3,
+    workers: int = DEFAULT_WORKERS,
     log: Callable[[str], None] = print,
-    progress: Callable[[int, int], None] | None = None,
+    progress: Callable[[DownloadProgress], None] | None = None,
+    cancel: threading.Event | None = None,
 ) -> DownloadResult:
     index = Index(out_dir)
     result = DownloadResult()
@@ -112,43 +160,94 @@ def download_all(
         else:
             todo.append((item, target))
 
-    total = len(todo)
+    state = DownloadProgress(total=len(todo), bytes_total=sum(item.size or 0 for item, _ in todo))
     lock = threading.Lock()
-    if progress:
-        progress(0, total)
+    stop = threading.Event()
+    last_emit = 0.0
+
+    def should_stop() -> bool:
+        return stop.is_set() or (cancel is not None and cancel.is_set())
+
+    def emit(force: bool = False) -> None:
+        nonlocal last_emit
+        if not progress:
+            return
+        with lock:
+            now = time.monotonic()
+            if not force and now - last_emit < 0.15:
+                return
+            last_emit = now
+            snapshot = DownloadProgress(**vars(state))
+        progress(snapshot)
+
+    def on_bytes(n: int) -> None:
+        with lock:
+            state.bytes_done += n
+        emit()
 
     def fetch(item: FileItem, target: Path) -> int:
-        if item.source == "legacy":
+        if should_stop():
+            raise Cancelled()
+        with lock:
+            state.current = target.name
+        if item.source == "text":
+            size = write_text_item(item, target)
+            on_bytes(size)
+        elif item.source == "legacy":
             url = client.legacy_signed_url(item.ref)
-            return client.download_to(url, target, authenticated=False)
-        return client.download_to(item.ref, target, authenticated=True)
+            size = client.download_to(url, target, authenticated=False, on_bytes=on_bytes, should_stop=should_stop)
+        else:
+            size = client.download_to(item.ref, target, authenticated=True, on_bytes=on_bytes, should_stop=should_stop)
+        set_mtime(item, target)
+        return size
 
-    done = 0
+    emit(force=True)
+    total = len(todo)
     try:
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        with ThreadPoolExecutor(max_workers=min(max(1, workers), MAX_WORKERS), thread_name_prefix="sc-dl-laden") as pool:
             futures = {pool.submit(fetch, item, target): (item, target) for item, target in todo}
-            for fut in as_completed(futures):
-                item, target = futures[fut]
-                with lock:
-                    done += 1
+            try:
+                for fut in as_completed(futures):
+                    item, target = futures[fut]
                     rel = target.relative_to(out_dir)
                     try:
                         size = fut.result()
+                    except Cancelled:
+                        result.cancelled = True
+                        continue
+                    except AuthError:
+                        raise
+                    except Exception as err:  # noqa: BLE001 - einzelne Fehler brechen den Lauf nicht ab
+                        result.failed += 1
+                        result.failed_items.append(item)
+                        result.errors.append(f"{rel.as_posix()}: {err}")
+                        with lock:
+                            state.done += 1
+                            done = state.done
+                            # Die Größe der Datei wurde eingeplant, kommt aber nicht mehr.
+                            state.bytes_total = max(state.bytes_done, state.bytes_total - (item.size or 0))
+                        log(f"[{done}/{total}] FEHLER {rel}: {err}")
+                    else:
                         index.record(item, target)
                         result.downloaded += 1
                         result.bytes += size
+                        with lock:
+                            state.done += 1
+                            done = state.done
+                            # Wich die echte Größe von der angekündigten ab, die Gesamtsumme nachziehen.
+                            state.bytes_total = max(state.bytes_done, state.bytes_total + size - (item.size or 0))
                         log(f"[{done}/{total}] {rel}")
-                    except AuthError:
-                        for other in futures:
-                            other.cancel()
-                        raise
-                    except (ApiError, OSError, Exception) as err:  # noqa: BLE001 - einzelne Fehler nicht abbrechen
-                        result.failed += 1
-                        log(f"[{done}/{total}] FEHLER {rel}: {err}")
-                    if progress:
-                        progress(done, total)
-                    if done % 20 == 0:
-                        index.save()
+                        if done % 20 == 0:
+                            index.save()
+                    emit(force=True)
+            except BaseException:
+                # Anmeldung abgelaufen oder Strg+C: laufende Downloads sofort beenden.
+                stop.set()
+                for other in futures:
+                    other.cancel()
+                raise
     finally:
         index.save()
+    if cancel is not None and cancel.is_set():
+        result.cancelled = True
     return result
