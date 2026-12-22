@@ -9,24 +9,13 @@ from typing import Callable
 from .api import ApiError, AuthError, SchulCloudClient, login_local
 from .config import DEFAULT_BASE_URL, Config, token_is_expired
 from .crawler import Crawler, FileItem
-from .download import download_all, plan_paths
+from .download import plan_selected
 from .filters import extension
 from .selection import build_tree, parse_selection
+from .terminal import run_crawl, run_download
+from .util import files_word, human_size
 
 InputFn = Callable[[str], str]
-
-
-def human_size(n: int) -> str:
-    size = float(n)
-    for unit in ("B", "KB", "MB"):
-        if size < 1024:
-            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{size:.1f} GB"
-
-
-def files_word(n: int) -> str:
-    return "1 Datei" if n == 1 else f"{n} Dateien"
 
 
 def ask(prompt: str, default: str = "", input_fn: InputFn = input) -> str:
@@ -127,7 +116,7 @@ def run(
     with client:
         print("\nSuche Dateien in allen Kursen und Räumen ...")
         try:
-            report = Crawler(client, log=lambda m: print(f"  {m}")).run()
+            report = run_crawl(lambda log, progress: Crawler(client, log=lambda m: log(f"  {m}"), progress=progress))
         except AuthError as err:
             print(str(err))
             return 2
@@ -146,7 +135,7 @@ def run(
         if not confirm.lower().startswith("j"):
             print("Abgebrochen.")
             return 0
-        result = download_all(client, plan_paths(selected, out), out)
+        result = run_download(client, plan_selected(report.items, selected, out), out)
     print(
         f"\nFertig: {result.downloaded} geladen, {result.skipped} schon vorhanden, "
         f"{result.failed} fehlgeschlagen. Ordner: {out}"

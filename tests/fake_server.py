@@ -92,7 +92,16 @@ class FakeSchulCloud:
                     "title": "Mathe 10a",
                     "elements": [
                         {"type": "lesson", "content": {"id": LESSON, "name": "Lineare Funktionen"}},
-                        {"type": "task", "content": {"id": TASK, "name": "Hausaufgabe 1"}},
+                        {
+                            "type": "task",
+                            "content": {
+                                "id": TASK,
+                                "name": "Hausaufgabe 1",
+                                "description": "<p>Bearbeite Seite 12, Nr. 3 &amp; 4.</p>",
+                                "dueDate": "2026-09-20T10:00:00.000Z",
+                                "updatedAt": "2026-09-15T08:00:00.000Z",
+                            },
+                        },
                         {"type": "column-board", "content": {"id": "x", "columnBoardId": CBOARD, "title": "Unterricht"}},
                     ],
                 }
@@ -103,8 +112,14 @@ class FakeSchulCloud:
                     "id": LESSON,
                     "name": "Lineare Funktionen",
                     "contents": [
-                        {"component": "text", "content": {"text": f'<a href="/files/file?file={LEGACY_FILE}">Blatt</a>'}}
+                        {
+                            "component": "text",
+                            "title": "Einstieg",
+                            "content": {"text": f'<p>Lies zuerst das <a href="/files/file?file={LEGACY_FILE}">Blatt</a>.</p>'},
+                        },
+                        {"component": "text", "title": "Entwurf", "hidden": True, "content": {"text": "<p>geheim</p>"}},
                     ],
+                    "materials": [{"title": "Erklärvideo", "url": "https://example.org/video"}],
                 }
             )
         if path == f"/api/v3/boards/{CBOARD}":
