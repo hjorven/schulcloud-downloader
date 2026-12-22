@@ -21,7 +21,7 @@ def test_static_app_crawls_and_zips(tmp_path):
         out = tmp_path / "out.zip"
         proc = subprocess.run(
             ["node", str(ROOT / "tests" / "web_node_check.js"), base, str(out)],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, encoding="utf-8", timeout=60,
         )
         assert proc.returncode == 0, proc.stderr
         data = json.loads(proc.stdout)
